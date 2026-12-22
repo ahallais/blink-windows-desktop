@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blink Viewer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Sign in -->
+  <main id="login" class="center" hidden>
+    <form id="login-form" class="panel">
+      <h1>Blink Viewer</h1>
+      <p class="muted">Sign in with your Blink account.</p>
+      <label>Email <input id="email" type="email" autocomplete="username" required></label>
+      <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+      <p id="login-error" class="error" hidden></p>
+      <button class="primary" type="submit">Sign in</button>
+      <button class="link" type="button" id="import-session">Import a session file from another PC</button>
+    </form>
+    <form id="otp-form" class="panel" hidden>
+      <h1>Verification code</h1>
+      <p id="otp-hint" class="muted"></p>
+      <label>Code <input id="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required></label>
+      <p id="otp-error" class="error" hidden></p>
+      <button class="primary" type="submit">Verify</button>
+      <button class="link" type="button" id="otp-back">Use another account</button>
+    </form>
+  </main>
+
+  <!-- App -->
+  <div id="app" hidden>
+    <nav>
+      <div class="brand">Blink Viewer</div>
+      <button class="tab" data-view="cameras">Cameras</button>
+      <button class="tab" data-view="clips">Clips</button>
+      <div class="spacer"></div>
+      <div id="account" class="muted small"></div>
+      <button class="link" id="export-session" title="Save an encrypted session file to sign in on another PC without an SMS code">Export session</button>
+      <button class="link" id="clear-cache" title="Delete the clips, thumbnails and lists saved on this PC. Nothing is removed from your Blink account.">Clear cache</button>
+      <button class="link" id="logout">Sign out</button>
+    </nav>
+
+    <section id="view-cameras" class="view">
+      <header>
+        <h2>Cameras</h2>
+        <button id="cameras-refresh">Refresh</button>
+      </header>
+      <div id="cameras" class="grid cameras"></div>
+    </section>
+
+    <section id="view-clips" class="view" hidden>
+      <header>
+        <h2>Clips</h2>
+        <select id="clip-filter" title="Filter by camera"></select>
+        <span id="clip-count" class="muted small"></span>
+        <div class="spacer"></div>
+        <button id="clips-select-all">Select all</button>
+        <button id="clips-download" disabled>Download</button>
+        <button id="clips-delete" class="danger" disabled>Delete</button>
+        <button id="clips-refresh">Refresh</button>
+      </header>
+      <div id="clips"></div>
+      <div id="clips-more" class="more"></div>
+    </section>
+  </div>
+
+  <!-- Clip player -->
+  <div id="player" class="modal" hidden>
+    <div class="modal-box">
+      <div class="modal-head">
+        <div>
+          <strong id="player-title"></strong>
+          <span id="player-sub" class="muted small"></span>
+        </div>
+        <div class="spacer"></div>
+        <button id="player-prev" title="Newer (←)">‹</button>
+        <button id="player-next" title="Older (→)">›</button>
+        <button id="player-download">Download</button>
+        <button id="player-delete" class="danger">Delete</button>
+        <button id="player-close" title="Close (Esc)">✕</button>
+      </div>
+      <video id="player-video" controls autoplay></video>
+    </div>
+  </div>
+
+  <!-- Live view -->
+  <div id="live" class="modal" hidden>
+    <div class="modal-box">
+      <div class="modal-head">
+        <div><span class="live-dot"></span><strong id="live-title"></strong></div>
+        <div class="spacer"></div>
+        <button id="live-restart" hidden>Restart</button>
+        <button id="live-close" title="Close (Esc)">✕</button>
+      </div>
+      <div class="video-wrap">
+        <video id="live-video" controls muted></video>
+        <div id="live-status" class="overlay"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm -->
+  <div id="confirm" class="modal" hidden>
+    <div class="panel">
+      <p id="confirm-text"></p>
+      <div class="row">
+        <div class="spacer"></div>
+        <button id="confirm-no">Cancel</button>
+        <button id="confirm-yes" class="danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Passphrase prompt (session export / import) -->
+  <div id="pass" class="modal" hidden>
+    <form id="pass-form" class="panel">
+      <h1 id="pass-title"></h1>
+      <p id="pass-text" class="muted"></p>
+      <label>Passphrase <input id="pass-1" type="password" autocomplete="off" required></label>
+      <label id="pass-2-row">Repeat passphrase <input id="pass-2" type="password" autocomplete="off"></label>
+      <p id="pass-error" class="error" hidden></p>
+      <div class="row">
+        <div class="spacer"></div>
+        <button type="button" id="pass-cancel">Cancel</button>
+        <button class="primary" type="submit" id="pass-ok"></button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" hidden></div>
+
+  <script src="vendor/mpegts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
