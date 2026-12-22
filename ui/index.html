@@ -53,6 +53,10 @@
       <header>
         <h2>Clips</h2>
         <select id="clip-filter" title="Filter by camera"></select>
+        <div id="clips-mode" class="seg">
+          <button data-mode="grid" class="on">Grid</button>
+          <button data-mode="timeline" title="All clips on a ribbon per day; plays the clips between two markers one after the other">Timeline</button>
+        </div>
         <span id="clip-count" class="muted small"></span>
         <div class="spacer"></div>
         <button id="clips-select-all">Select all</button>
@@ -61,6 +65,21 @@
         <button id="clips-refresh">Refresh</button>
       </header>
       <div id="clips"></div>
+      <div id="timeline" hidden>
+        <div class="tl-stage">
+          <video id="tl-video" controls></video>
+          <div id="tl-idle"><button id="tl-play" class="primary"></button></div>
+        </div>
+        <div class="tl-bar">
+          <button id="tl-prev" title="Previous clip (←)">‹</button>
+          <button id="tl-next" title="Next clip (→)">›</button>
+          <button id="tl-order" title="Order in which the clips are played"></button>
+          <div class="tl-now"><strong id="tl-now"></strong><span id="tl-sub" class="muted small"></span></div>
+          <div class="spacer"></div>
+          <span id="tl-summary" class="muted small"></span>
+        </div>
+        <div id="tl-days"></div>
+      </div>
       <div id="clips-more" class="more"></div>
     </section>
   </div>
@@ -127,6 +146,8 @@
       </div>
     </form>
   </div>
+
+  <div id="tl-tip" hidden></div>
 
   <div id="toast" hidden></div>
 

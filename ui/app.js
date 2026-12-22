@@ -15,6 +15,7 @@ const state = {
   filter: "",
   selected: new Set(),
   playing: null, // clip id shown in the player
+  chain: null, // clip ids the player plays one after the other (a group of the grid)
   live: null, // { device, sid, player }
   askFolder: false,
 };
@@ -118,6 +119,7 @@ async function busy(button, fn) {
 
 function showLogin() {
   closePlayer();
+  tlStop();
   closeLive();
   $("app").hidden = true;
   $("login").hidden = false;
@@ -291,6 +293,7 @@ function showView(name) {
   }
   $("view-cameras").hidden = name !== "cameras";
   $("view-clips").hidden = name !== "clips";
+  if (name !== "clips") $("tl-video").pause();
   if (name === "clips" && !state.clipsLoaded) openClips();
 }
 for (const t of document.querySelectorAll(".tab")) t.onclick = () => showView(t.dataset.view);
@@ -415,6 +418,7 @@ function clipName(c) {
   );
 }
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const minuteFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 
 // First visit of the clips tab: show the list saved by the last run, then ask
@@ -524,6 +528,11 @@ function renderMore() {
 }
 
 function renderClips() {
+  if (tl.on) {
+    renderTimeline();
+    updateSelectionUi();
+    return;
+  }
   const root = $("clips");
   const clips = visibleClips();
   const groups = new Map();
@@ -536,7 +545,11 @@ function renderClips() {
   for (const [day, list] of groups) {
     nodes.push(
       h("div", { class: "day" }, day),
-      h("div", { class: "grid clips" }, list.map(clipCard)),
+      h(
+        "div",
+        { class: "grid clips" },
+        burstsOf(list).map((b) => (b.length > 1 ? burstBox(b) : clipCard(b[0]))),
+      ),
     );
   }
   if (!clips.length && !state.loadingClips) {
@@ -544,6 +557,63 @@ function renderClips() {
   }
   root.replaceChildren(...nodes);
   updateSelectionUi();
+}
+
+// Clips that start within the same 10 seconds are one event seen by several
+// cameras: they are shown together. `list` is in display order, newest first.
+const BURST_MS = 10000;
+function burstsOf(list) {
+  const bursts = [];
+  let anchor = 0;
+  for (const c of list) {
+    const t = clipDate(c).getTime();
+    const last = bursts[bursts.length - 1];
+    if (last && Math.abs(anchor - t) <= BURST_MS) {
+      last.push(c);
+    } else {
+      bursts.push([c]);
+      anchor = t;
+    }
+  }
+  return bursts;
+}
+
+// "18:50 (42 - 44)": the minute, then the seconds of the first and last clip.
+function burstLabel(clips) {
+  const times = clips.map((c) => clipDate(c).getTime());
+  const first = new Date(Math.min(...times));
+  const last = new Date(Math.max(...times));
+  if (minuteFmt.format(first) !== minuteFmt.format(last)) {
+    return [`${timeFmt.format(first)} - ${timeFmt.format(last)}`];
+  }
+  return [
+    minuteFmt.format(first),
+    h("span", { class: "muted" }, ` (${pad(first.getSeconds())} - ${pad(last.getSeconds())})`),
+  ];
+}
+
+function burstBox(clips) {
+  // Played in the order things happened, whatever the order of the list.
+  const chain = [...clips].sort((a, b) => clipDate(a) - clipDate(b)).map((c) => c.id);
+  return h(
+    "div",
+    { class: `burst n${Math.min(clips.length, 4)}` },
+    clips.map(clipCard),
+    h(
+      "div",
+      { class: "burst-time" },
+      h(
+        "button",
+        {
+          class: "primary burst-play",
+          title: `Play these ${clips.length} clips one after the other`,
+          onclick: () => openPlayer(chain[0], chain),
+        },
+        "▶",
+      ),
+      h("span", {}, burstLabel(clips), h("span", { class: "muted" }, ` · ${clips.length} clips`)),
+    ),
+  );
 }
 
 function clipCard(c) {
@@ -675,12 +745,20 @@ async function deleteClips(clips) {
 
 // ----------------------------------------------------------------- player
 
-function openPlayer(id) {
+// `chain`: clip ids to play one after the other, starting at `id`. Stepping to a clip
+// outside the chain ends it.
+function openPlayer(id, chain) {
   const c = clipById(id);
   if (!c) return;
   state.playing = id;
+  if (chain) state.chain = chain;
+  else if (state.chain && !state.chain.includes(id)) state.chain = null;
+  const place = state.chain ? ` · ${state.chain.indexOf(id) + 1} / ${state.chain.length}` : "";
   $("player-title").textContent = c.device_name || "";
-  $("player-sub").textContent = `${dayFmt.format(clipDate(c))} · ${timeFmt.format(clipDate(c))}`;
+  $("player-sub").textContent = `${dayFmt.format(clipDate(c))} · ${timeFmt.format(clipDate(c))}${place}`;
+  // Fetch the following clip of the chain now, so that it starts without a pause.
+  const after = state.chain && clipById(state.chain[state.chain.indexOf(id) + 1]);
+  state.warm = after ? h("video", { preload: "auto", muted: true, src: mediaUrl(after.media, true) }) : null;
   const list = visibleClips();
   const i = list.findIndex((x) => x.id === id);
   $("player-prev").disabled = i <= 0;
@@ -705,10 +783,16 @@ function closePlayer() {
   v.load();
   $("player").hidden = true;
   state.playing = null;
+  state.chain = null;
+  state.warm = null;
 }
 
 $("player-video").addEventListener("error", () => {
   if (state.playing) toast("This clip could not be played.", { error: true });
+});
+$("player-video").addEventListener("ended", () => {
+  const next = state.chain && state.chain[state.chain.indexOf(state.playing) + 1];
+  if (next) openPlayer(next);
 });
 $("player-prev").onclick = () => stepPlayer(-1);
 $("player-next").onclick = () => stepPlayer(1);
@@ -817,6 +901,405 @@ listen("live-ended", (ev) => {
 $("live-close").onclick = closeLive;
 $("live-restart").onclick = () => state.live && openLive(state.live.device);
 
+// --------------------------------------------------------------- timeline
+
+// A ribbon per day with every loaded clip on it, and two markers: the clips between
+// the markers play one after the other in a single player.
+const DAY_MS = 86400000;
+const LANE = 9; // height of a camera lane in a ribbon, px
+const CAM_COLORS = ["#38bdf8", "#fbbf24", "#4ade80", "#f472b6", "#a78bfa", "#fb923c", "#2dd4bf", "#f87171"];
+const tl = {
+  on: false,
+  start: null, // markers, ms
+  end: null,
+  reverse: false, // play newest first
+  current: null, // id of the clip in the timeline player
+  errors: 0, // clips in a row that failed to play
+  days: [], // { day, strip, items, range, from, to, head }
+  cameras: new Map(), // device id -> { name, color, row }
+  blocks: new Map(), // clip id -> its block on the ribbon
+};
+const shortDayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
+const clipTime = (c) => clipDate(c).getTime();
+function dayStart(t) {
+  const d = new Date(t);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function setClipsMode(mode) {
+  tl.on = mode === "timeline";
+  for (const b of $("clips-mode").children) b.classList.toggle("on", b.dataset.mode === mode);
+  $("clips").hidden = tl.on;
+  $("timeline").hidden = !tl.on;
+  for (const id of ["clips-select-all", "clips-download", "clips-delete"]) $(id).hidden = tl.on;
+  if (!tl.on) tlStop();
+  renderClips();
+}
+for (const b of $("clips-mode").children) b.onclick = () => setClipsMode(b.dataset.mode);
+
+function renderTimeline() {
+  const clips = visibleClips();
+  // A colour per camera of the account, the same whatever the filter.
+  const all = new Map(state.devices.map((d) => [String(d.id), d.name]));
+  for (const c of state.clips) {
+    if (!all.has(String(c.device_id))) all.set(String(c.device_id), c.device_name || "Camera");
+  }
+  const shown = new Set(clips.map((c) => String(c.device_id)));
+  tl.cameras = new Map();
+  [...all].forEach(([id, name], i) => {
+    if (shown.has(id)) {
+      tl.cameras.set(id, { name, color: CAM_COLORS[i % CAM_COLORS.length], row: tl.cameras.size });
+    }
+  });
+  if (tl.start == null && clips.length) {
+    tl.start = dayStart(clipTime(clips[0])); // the latest day with clips
+    tl.end = tl.start + DAY_MS;
+  }
+
+  const byDay = new Map();
+  for (const c of clips) {
+    const day = dayStart(clipTime(c));
+    if (!byDay.has(day)) byDay.set(day, []);
+    byDay.get(day).push(c);
+  }
+  const height = Math.max(tl.cameras.size, 2) * LANE + 7;
+  tl.blocks = new Map();
+  tl.days = [...byDay].map(([day, list]) => {
+    const items = list.map((c) => {
+      const cam = tl.cameras.get(String(c.device_id));
+      const f0 = (clipTime(c) - day) / DAY_MS;
+      const f1 = f0 + ((c.seconds || 0) * 1000) / DAY_MS;
+      const el = h("div", {
+        class: `tl-clip${c.id === tl.current ? " on" : ""}`,
+        style:
+          `left:${f0 * 100}%;width:${(f1 - f0) * 100}%;top:${4 + cam.row * LANE}px;` +
+          `height:${LANE - 2}px;background:${cam.color}`,
+      });
+      tl.blocks.set(c.id, el);
+      return { c, f0, f1, row: cam.row, el };
+    });
+    const d = {
+      day,
+      items,
+      range: h("div", { class: "tl-range" }),
+      from: h("div", { class: "tl-handle", title: "Start marker: drag" }),
+      to: h("div", { class: "tl-handle", title: "End marker: drag" }),
+      head: h("div", { class: "tl-head", hidden: true }),
+    };
+    d.strip = h("div", { class: "tl-strip", style: `height:${height}px` }, d.range, items.map((it) => it.el), d.head, d.from, d.to);
+    d.row = h(
+      "div",
+      { class: "tl-row" },
+      h(
+        "button",
+        {
+          class: "tl-label",
+          title: "Put the markers around this day",
+          onclick: () => {
+            tl.start = day;
+            tl.end = day + DAY_MS;
+            updateRange();
+          },
+        },
+        shortDayFmt.format(new Date(day)),
+        h("span", { class: "muted small" }, ` · ${list.length}`),
+      ),
+      d.strip,
+    );
+    return d;
+  });
+
+  const top = h(
+    "div",
+    { class: "tl-row tl-top" },
+    h(
+      "div",
+      { class: "tl-legend" },
+      [...tl.cameras.values()].map((cam) => h("span", {}, h("i", { style: `background:${cam.color}` }), cam.name)),
+      h("span", { class: "spacer" }),
+      h("span", { class: "muted" }, "Drag on a ribbon or move the markers to choose what plays; click a clip to play it"),
+    ),
+    h("span", {}),
+    h(
+      "div",
+      { class: "tl-axis" },
+      [0, 3, 6, 9, 12, 15, 18, 21].map((hr) => h("span", { style: `left:${(hr / 24) * 100}%` }, `${pad(hr)}:00`)),
+    ),
+  );
+  $("tl-days").replaceChildren(
+    ...(clips.length ? [top, ...tl.days.map((d) => d.row)] : state.loadingClips ? [] : [h("div", { class: "empty" }, "No clips.")]),
+  );
+  updateRange();
+  movePlayhead();
+}
+
+// The clips between the markers, in playing order.
+function tlQueue() {
+  const dir = tl.reverse ? -1 : 1;
+  return visibleClips()
+    .filter((c) => clipTime(c) >= tl.start && clipTime(c) < tl.end)
+    .sort((a, b) => (clipTime(a) - clipTime(b)) * dir);
+}
+
+function momentText(t) {
+  return `${shortDayFmt.format(new Date(t))} ${minuteFmt.format(new Date(t))}`;
+}
+
+function updateRange() {
+  for (const d of tl.days) {
+    const a = Math.max(tl.start, d.day);
+    const b = Math.min(tl.end, d.day + DAY_MS);
+    d.range.hidden = b <= a;
+    d.range.style.left = `${((a - d.day) / DAY_MS) * 100}%`;
+    d.range.style.width = `${((b - a) / DAY_MS) * 100}%`;
+    d.from.hidden = tl.start < d.day || tl.start >= d.day + DAY_MS;
+    d.from.style.left = `${((tl.start - d.day) / DAY_MS) * 100}%`;
+    d.to.hidden = tl.end <= d.day || tl.end > d.day + DAY_MS;
+    d.to.style.left = `${((tl.end - d.day) / DAY_MS) * 100}%`;
+  }
+  const q = tl.start == null ? [] : tlQueue();
+  const secs = q.reduce((n, c) => n + (c.seconds || 0), 0);
+  const length = secs >= 90 ? `${Math.round(secs / 60)} min` : `${secs} s`;
+  $("tl-summary").textContent = q.length
+    ? `${momentText(tl.start)} → ${momentText(tl.end - 1)} · ${q.length} clip${q.length === 1 ? "" : "s"} · ${length}`
+    : "";
+  $("tl-play").disabled = !q.length;
+  $("tl-play").textContent = q.length
+    ? `▶  Play ${q.length} clip${q.length === 1 ? "" : "s"} (${length})`
+    : "No clips between the markers";
+  $("tl-order").textContent = tl.reverse ? "Newest first" : "Oldest first";
+  updateNow();
+}
+
+function updateNow() {
+  const c = tl.current && clipById(tl.current);
+  const q = c ? tlQueue() : [];
+  const i = q.indexOf(c);
+  $("tl-now").textContent = c ? c.device_name || "" : "";
+  $("tl-sub").textContent = c
+    ? `${momentText(clipTime(c))}:${pad(clipDate(c).getSeconds())}${i >= 0 ? ` · ${i + 1} / ${q.length}` : ""}`
+    : "";
+  $("tl-prev").disabled = $("tl-next").disabled = !c;
+}
+
+function tlPlay(c) {
+  const before = tl.blocks.get(tl.current);
+  if (before) before.classList.remove("on");
+  tl.current = c.id;
+  const block = tl.blocks.get(c.id);
+  if (block) {
+    block.classList.add("on");
+    block.parentElement.scrollIntoView({ block: "nearest" });
+  }
+  $("tl-idle").hidden = true;
+  const v = $("tl-video");
+  v.src = mediaUrl(c.media, true);
+  v.play().catch(() => {});
+  updateNow();
+  movePlayhead();
+  // Fetch the following clip now, so that it starts without a pause.
+  const q = tlQueue();
+  const next = q[q.indexOf(c) + 1];
+  if (next) {
+    tl.warm = h("video", { preload: "auto", muted: true, src: mediaUrl(next.media, true) });
+  }
+}
+
+// The clip `delta` places after the current one in playing order; the range may have
+// moved since, so the current clip is not always in the queue.
+function tlStep(delta) {
+  const q = tlQueue();
+  const c = tl.current && clipById(tl.current);
+  if (!c) return q.length ? tlPlay(q[0]) : undefined;
+  let i = q.indexOf(c);
+  if (i >= 0) {
+    i += delta;
+  } else {
+    const dir = tl.reverse ? -1 : 1;
+    const after = q.findIndex((x) => (clipTime(x) - clipTime(c)) * dir > 0);
+    i = delta > 0 ? (after < 0 ? q.length : after) : (after < 0 ? q.length : after) - 1;
+  }
+  if (q[i]) tlPlay(q[i]);
+  else if (delta > 0) tlStop();
+}
+
+function tlStop() {
+  const v = $("tl-video");
+  v.pause();
+  v.removeAttribute("src");
+  v.load();
+  const block = tl.blocks.get(tl.current);
+  if (block) block.classList.remove("on");
+  tl.current = null;
+  tl.warm = null;
+  $("tl-idle").hidden = false;
+  updateNow();
+  movePlayhead();
+}
+
+function movePlayhead() {
+  const c = tl.current && clipById(tl.current);
+  const t = c ? clipTime(c) + ($("tl-video").currentTime || 0) * 1000 : null;
+  for (const d of tl.days) {
+    d.head.hidden = t == null || t < d.day || t >= d.day + DAY_MS;
+    if (!d.head.hidden) d.head.style.left = `${((t - d.day) / DAY_MS) * 100}%`;
+  }
+}
+
+$("tl-play").onclick = () => tlStep(1);
+$("tl-prev").onclick = () => tlStep(-1);
+$("tl-next").onclick = () => tlStep(1);
+$("tl-order").onclick = () => {
+  tl.reverse = !tl.reverse;
+  updateRange();
+};
+$("tl-video").addEventListener("timeupdate", movePlayhead);
+$("tl-video").addEventListener("playing", () => (tl.errors = 0));
+$("tl-video").addEventListener("ended", () => tlStep(1));
+$("tl-video").addEventListener("error", () => {
+  if (!tl.current) return;
+  if (++tl.errors >= 3) {
+    tl.errors = 0;
+    tlStop();
+    toast("The clips could not be played.", { error: true });
+  } else {
+    toast("A clip could not be played; it was skipped.", { error: true });
+    tlStep(1);
+  }
+});
+
+// The ribbon under the pointer (or the nearest one) and the time at the pointer.
+function ribbonAt(ev) {
+  let best = null;
+  let gap = Infinity;
+  for (const d of tl.days) {
+    const r = d.strip.getBoundingClientRect();
+    const dy = ev.clientY < r.top ? r.top - ev.clientY : ev.clientY > r.bottom ? ev.clientY - r.bottom : 0;
+    if (dy < gap) {
+      gap = dy;
+      best = { d, r };
+    }
+  }
+  if (!best) return null;
+  const f = Math.min(1, Math.max(0, (ev.clientX - best.r.left) / best.r.width));
+  const inside = gap === 0 && ev.clientX >= best.r.left && ev.clientX <= best.r.right;
+  return { ...best, inside, t: best.d.day + Math.round(f * 1440) * 60000 }; // whole minutes
+}
+
+// The clip drawn at the pointer. Blocks are a few pixels wide, so near is enough.
+function clipAt(ev) {
+  const p = ribbonAt(ev);
+  if (!p || !p.inside) return null;
+  const x = ev.clientX - p.r.left;
+  const row = Math.floor((ev.clientY - p.r.top - 4) / LANE);
+  let best = null;
+  let near = 7;
+  for (const it of p.d.items) {
+    const x0 = it.f0 * p.r.width;
+    const x1 = Math.max(x0 + 3, it.f1 * p.r.width);
+    const dist = (x < x0 ? x0 - x : x > x1 ? x - x1 : 0) + (it.row === row ? 0 : 3);
+    if (dist < near) {
+      near = dist;
+      best = { c: it.c, r: p.r, strip: p.d.strip };
+    }
+  }
+  return best;
+}
+
+let tipFor = null;
+function showTip(hit, ev) {
+  const tip = $("tl-tip");
+  for (const d of tl.days) d.strip.classList.toggle("over", !!hit && hit.strip === d.strip);
+  if (!hit) {
+    tip.hidden = true;
+    tipFor = null;
+    return;
+  }
+  const c = hit.c;
+  if (tipFor !== c.id) {
+    tipFor = c.id;
+    const cam = tl.cameras.get(String(c.device_id));
+    tip.replaceChildren(
+      c.thumbnail ? h("img", { src: mediaUrl(c.thumbnail, true), alt: "" }) : "",
+      h(
+        "div",
+        {},
+        h("i", { style: `background:${cam ? cam.color : "transparent"}` }),
+        h("strong", {}, c.device_name || ""),
+        h("br"),
+        h("span", { class: "muted small" }, `${timeFmt.format(clipDate(c))}${c.seconds ? ` · ${c.seconds} s` : ""}`),
+      ),
+    );
+  }
+  tip.hidden = false;
+  const w = tip.offsetWidth;
+  const ht = tip.offsetHeight;
+  tip.style.left = `${Math.min(innerWidth - w - 8, Math.max(8, ev.clientX - w / 2))}px`;
+  tip.style.top = `${hit.r.top - ht - 8 >= 8 ? hit.r.top - ht - 8 : hit.r.bottom + 8}px`;
+}
+
+// Dragging a marker moves it; dragging on a ribbon draws a new range, also across
+// days; a plain click on a clip plays it.
+let drag = null;
+$("tl-days").addEventListener("pointerdown", (ev) => {
+  if (ev.button !== 0) return;
+  const handle = ev.target.closest(".tl-handle");
+  const p = ribbonAt(ev);
+  if (handle) {
+    drag = { kind: tl.days.some((d) => d.from === handle) ? "start" : "end" };
+  } else if (p && ev.target.closest(".tl-strip")) {
+    drag = { kind: "new", anchor: p.t, x: ev.clientX, y: ev.clientY, moved: false };
+  } else {
+    return;
+  }
+  ev.preventDefault();
+  $("tl-days").setPointerCapture(ev.pointerId);
+  showTip(null);
+});
+$("tl-days").addEventListener("pointermove", (ev) => {
+  if (!drag) return showTip(clipAt(ev), ev);
+  const p = ribbonAt(ev);
+  if (!p) return;
+  if (drag.kind === "start") {
+    tl.start = Math.min(p.t, tl.end - 60000);
+  } else if (drag.kind === "end") {
+    tl.end = Math.max(p.t, tl.start + 60000);
+  } else {
+    if (!drag.moved && Math.hypot(ev.clientX - drag.x, ev.clientY - drag.y) < 5) return;
+    drag.moved = true;
+    tl.start = Math.min(drag.anchor, p.t);
+    tl.end = Math.max(drag.anchor, p.t, tl.start + 60000);
+  }
+  updateRange();
+});
+function endDrag(ev) {
+  const d = drag;
+  drag = null;
+  if (!d) return;
+  if (d.kind === "new" && !d.moved && ev.type === "pointerup") {
+    const hit = clipAt(ev);
+    if (hit) {
+      // Outside the markers: move them around the day of that clip.
+      if (clipTime(hit.c) < tl.start || clipTime(hit.c) >= tl.end) {
+        tl.start = dayStart(clipTime(hit.c));
+        tl.end = tl.start + DAY_MS;
+        updateRange();
+      }
+      tlPlay(hit.c);
+    }
+  }
+}
+$("tl-days").addEventListener("pointerup", endDrag);
+$("tl-days").addEventListener("pointercancel", endDrag);
+$("tl-days").addEventListener("pointerleave", () => drag || showTip(null));
+$("tl-days").addEventListener("scroll", (ev) => {
+  showTip(null);
+  const el = ev.target;
+  if (state.next && !state.loadingClips && el.scrollTop + el.clientHeight > el.scrollHeight - 200) {
+    loadMoreClips();
+  }
+});
+
 // --------------------------------------------------------------- keyboard
 
 document.addEventListener("keydown", (ev) => {
@@ -832,8 +1315,11 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closePlayer();
     else if (ev.key === "ArrowLeft" && ev.target.tagName !== "VIDEO") stepPlayer(-1);
     else if (ev.key === "ArrowRight" && ev.target.tagName !== "VIDEO") stepPlayer(1);
-  } else if (!$("live").hidden && ev.key === "Escape") {
-    closeLive();
+  } else if (!$("live").hidden) {
+    if (ev.key === "Escape") closeLive();
+  } else if (tl.on && !$("view-clips").hidden && !["VIDEO", "INPUT", "SELECT"].includes(ev.target.tagName)) {
+    if (ev.key === "ArrowLeft") tlStep(-1);
+    else if (ev.key === "ArrowRight") tlStep(1);
   }
 });
 document.addEventListener("contextmenu", (ev) => {

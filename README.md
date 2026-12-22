@@ -12,6 +12,9 @@ Tauri 2, Rust and a plain HTML/JS interface.
   `%APPDATA%\com.leon.blinkviewer`; the password is never stored.
 - Cameras with preview, new snapshot and live view
 - Clips: list, filter by camera, play, download (default `Downloads\Blink Clips`), delete
+- Clips recorded within the same 10 seconds (one event seen by several cameras) are framed together
+- Timeline: every clip on a ribbon per day, one lane per camera, with a preview on hover; the clips
+  between two movable markers play one after the other
 - Session export and import, protected by a passphrase
 
 ## Install
