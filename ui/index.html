@@ -34,8 +34,10 @@
       <div class="brand">Blink Viewer</div>
       <button class="tab" data-view="cameras">Cameras</button>
       <button class="tab" data-view="clips">Clips</button>
+      <div id="calendar" hidden></div>
       <div class="spacer"></div>
       <div id="account" class="muted small"></div>
+      <button class="link" id="open-settings" title="Where clips are saved, and how the folders are laid out">Settings</button>
       <button class="link" id="export-session" title="Save an encrypted session file to sign in on another PC without an SMS code">Export session</button>
       <button class="link" id="clear-cache" title="Delete the clips, thumbnails and lists saved on this PC. Nothing is removed from your Blink account.">Clear cache</button>
       <button class="link" id="logout">Sign out</button>
@@ -52,11 +54,16 @@
     <section id="view-clips" class="view" hidden>
       <header>
         <h2>Clips</h2>
-        <select id="clip-filter" title="Filter by camera"></select>
+        <select id="clip-source" title="Where the clips come from" hidden></select>
+        <select id="clip-filter" title="Show the clips of one camera"></select>
+        <button id="filter-reset" title="Show the clips of every camera again" hidden>Show all</button>
         <div id="clips-mode" class="seg">
           <button data-mode="grid" class="on">Grid</button>
           <button data-mode="timeline" title="All clips on a ribbon per day; plays the clips between two markers one after the other">Timeline</button>
         </div>
+        <label id="clip-group-label" class="inline muted small" title="Clips that follow each other within this delay are framed together as one event">Group within
+          <select id="clip-group"></select>
+        </label>
         <span id="clip-count" class="muted small"></span>
         <div class="spacer"></div>
         <button id="clips-select-all">Select all</button>
@@ -70,14 +77,22 @@
           <video id="tl-video" controls></video>
           <div id="tl-idle"><button id="tl-play" class="primary"></button></div>
         </div>
+        <div id="tl-resize" title="Drag to resize the player; double-click to reset"></div>
         <div class="tl-bar">
           <button id="tl-prev" title="Previous clip (←)">‹</button>
           <button id="tl-next" title="Next clip (→)">›</button>
           <button id="tl-order" title="Order in which the clips are played"></button>
+          <button id="tl-days-order" title="Order of the days below"></button>
+          <div class="seg">
+            <button id="tl-zoom-out" title="Narrower ribbons">−</button>
+            <button id="tl-zoom" disabled></button>
+            <button id="tl-zoom-in" title="Wider ribbons: more room between clips, scroll sideways">+</button>
+          </div>
           <div class="tl-now"><strong id="tl-now"></strong><span id="tl-sub" class="muted small"></span></div>
           <div class="spacer"></div>
           <span id="tl-summary" class="muted small"></span>
         </div>
+        <div id="tl-legend"></div>
         <div id="tl-days"></div>
       </div>
       <div id="clips-more" class="more"></div>
@@ -147,6 +162,30 @@
     </form>
   </div>
 
+  <!-- Settings -->
+  <div id="settings" class="modal" hidden>
+    <div class="panel wide">
+      <h1>Settings</h1>
+      <div>
+        <label>Clips are saved to</label>
+        <div id="settings-dir" class="path"></div>
+        <div class="row">
+          <button id="settings-change">Change…</button>
+          <button id="settings-open">Open folder</button>
+        </div>
+      </div>
+      <label>Folders and file names
+        <select id="settings-layout"></select>
+      </label>
+      <p class="muted small">Playing a clip also keeps a copy in a private cache (up to 2 GB), which “Clear cache” empties. Saved clips are never touched by that.</p>
+      <div class="row">
+        <div class="spacer"></div>
+        <button id="settings-close" class="primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="menu" hidden></div>
   <div id="tl-tip" hidden></div>
 
   <div id="toast" hidden></div>

@@ -78,7 +78,7 @@ nav {
 .tab { text-align: left; background: none; border-color: transparent; }
 .tab.active { background: var(--panel-2); border-color: var(--line); color: var(--accent); }
 #account { padding: 0 8px; overflow: hidden; text-overflow: ellipsis; }
-#logout, #export-session, #clear-cache { text-align: left; padding: 4px 8px; }
+#logout, #export-session, #clear-cache, #open-settings { text-align: left; padding: 4px 8px; }
 
 .view { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 .view > header {
@@ -89,10 +89,13 @@ nav {
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
 }
-.view > header + div { flex: 1; overflow-y: auto; padding: 18px 20px; }
+.view > header + div { flex: 1; overflow: auto; padding: 18px 20px; }
+.view > header select { max-width: 220px; }
+label.inline { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+label.inline select { padding: 5px 8px; color: var(--text); }
 #view-clips { overflow: hidden; }
 #clips { flex: 1; }
-#view-clips > #clips { overflow-y: auto; }
+#view-clips > #clips { overflow: auto; }
 .more { padding: 0 20px 14px; text-align: center; color: var(--muted); min-height: 8px; }
 
 .grid { display: grid; gap: 14px; align-content: start; }
@@ -124,6 +127,7 @@ nav {
   background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2304202e' stroke-width='2.6' stroke-linecap='round'%3E%3Cpath d='M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.2 1.2'/%3E%3Cpath d='M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2'/%3E%3C/svg%3E") center / 16px no-repeat;
   box-shadow: 0 0 0 3px var(--burst-bg);
 }
+@container (max-width: 397px) { .burst { grid-column: span 1; } }
 .burst-time { grid-column: 1 / -1; padding: 0 4px 2px; font-weight: 600; display: flex; align-items: center; gap: 9px; }
 .burst-play { width: 28px; height: 28px; padding: 0 0 0 2px; border-radius: 50%; font-size: 12px; line-height: 1; flex: none; }
 /* Three and four columns fit from these widths (190px cards, 14px gap). */
@@ -141,25 +145,37 @@ nav {
 #timeline { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .tl-stage { position: relative; background: #000; flex: none; }
 #tl-video { display: block; width: 100%; height: min(42vh, 520px); background: #000; }
+#tl-resize { flex: none; height: 9px; cursor: ns-resize; background: var(--panel); border-bottom: 1px solid var(--line); position: relative; touch-action: none; }
+#tl-resize::after { content: ""; position: absolute; left: 50%; top: 3px; width: 44px; height: 3px; margin-left: -22px; border-radius: 2px; background: var(--muted); opacity: .6; }
+#tl-resize:hover::after { background: var(--accent); opacity: 1; }
+.tl-bar .seg button { padding: 7px 10px; }
+#tl-zoom { min-width: 42px; opacity: 1; color: var(--muted); }
 #tl-idle { position: absolute; inset: 0; display: grid; place-items: center; background: #000; }
 #tl-play { font-size: 16px; padding: 10px 20px; }
 .tl-bar { display: flex; align-items: center; gap: 8px; padding: 8px 20px; border-bottom: 1px solid var(--line); flex: none; }
 .tl-now { margin-left: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tl-now .small { margin-left: 8px; }
-#tl-days { flex: 1; overflow-y: auto; padding: 0 20px 12px; touch-action: none; }
-.tl-row { display: grid; grid-template-columns: 132px 1fr; align-items: center; margin-top: 6px; }
+#tl-legend { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12px; padding: 8px 20px 2px; }
+.tl-key { display: flex; align-items: center; padding: 3px 9px 3px 7px; border-radius: 999px; font-size: 12px; }
+.tl-key i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 6px; }
+.tl-key.off { background: none; color: var(--muted); text-decoration: line-through; }
+.tl-key.off i { background: none !important; box-shadow: inset 0 0 0 1.5px var(--muted); }
+#tl-legend .muted { font-size: 11px; }
+/* The ribbons scroll both ways once widened; the day names stay on the left. */
+#tl-days { flex: 1; overflow: auto; padding: 0 0 12px; touch-action: none; }
+.tl-inner { min-width: calc(152px + (100% - 172px) * var(--zoom, 1) + 20px); padding-right: 20px; }
+.tl-row { display: grid; grid-template-columns: 152px 1fr; align-items: center; margin-top: 6px; }
 .tl-top {
-  position: sticky; top: 0; z-index: 4; background: var(--bg); margin: 0; padding: 8px 0 2px;
+  position: sticky; top: 0; z-index: 5; background: var(--bg); margin: 0; padding: 6px 0 2px;
   align-items: end; color: var(--muted); font-size: 11px;
 }
-.tl-legend { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; margin-bottom: 8px; }
-.tl-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 5px; }
+.tl-top .tl-label { align-self: stretch; }
 .tl-axis { position: relative; height: 14px; }
 .tl-axis span { position: absolute; transform: translateX(-50%); }
 .tl-axis span:first-child { transform: none; }
 .tl-label {
-  background: none; border: none; padding: 2px 0; text-align: left; color: var(--text);
-  overflow: hidden; text-overflow: ellipsis;
+  background: var(--bg); border: none; border-radius: 0; padding: 2px 0 2px 20px; text-align: left; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; position: sticky; left: 0; z-index: 4; align-self: stretch;
 }
 .tl-label:hover { color: var(--accent); }
 .tl-strip {
@@ -192,6 +208,35 @@ nav {
 #tl-tip img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #0a0e17; }
 #tl-tip div { padding: 6px 9px 8px; }
 #tl-tip i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-right: 6px; }
+
+/* Calendar of the side column */
+#calendar { margin-top: 14px; padding: 10px 4px 0; border-top: 1px solid var(--line); }
+.cal-head { display: flex; align-items: center; gap: 4px; margin-bottom: 6px; }
+.cal-head strong { flex: 1; text-align: center; font-size: 12px; text-transform: capitalize; }
+.cal-head button { padding: 0 7px; background: none; border-color: transparent; color: var(--muted); font-size: 16px; line-height: 22px; }
+.cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+.cal-wd { text-align: center; font-size: 10px; color: var(--muted); padding-bottom: 2px; }
+.cal-day { padding: 0; aspect-ratio: 1; border-radius: 7px; font-size: 11px; background: none; border-color: transparent; }
+.cal-day:disabled { opacity: .35; }
+.cal-day.has { background: color-mix(in srgb, var(--accent) var(--fill), var(--panel)); color: #fff; font-weight: 600; }
+.cal-day.has:hover { border-color: #fff; }
+.cal-day.today { border-color: var(--muted); opacity: 1; }
+.cal-foot { margin-top: 8px; line-height: 1.35; }
+.cal-foot button { padding: 0; font-size: 12px; }
+
+/* Right-click menu */
+#menu {
+  position: fixed; z-index: 30; min-width: 190px; padding: 5px; display: flex; flex-direction: column;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, .5);
+}
+#menu button { text-align: left; background: none; border: none; border-radius: 6px; padding: 6px 10px; }
+#menu button:hover { background: var(--line); }
+
+.panel.wide { width: min(520px, 92vw); }
+.panel select { width: 100%; margin-top: 4px; }
+.path { user-select: text; word-break: break-all; margin: 4px 0 8px; padding: 7px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); }
+.no-thumb { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; text-align: center; color: var(--muted); font-size: 12px; }
 
 .card {
   background: var(--panel);

@@ -23,6 +23,41 @@ struct App {
     port: u16,
     live: Mutex<Option<live::LiveSession>>,
     download_dir: Mutex<Option<PathBuf>>,
+    /// Where the folder chosen for saved clips is remembered between runs.
+    settings_file: PathBuf,
+}
+
+fn load_download_dir(file: &Path) -> Option<PathBuf> {
+    let j: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    j["download_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// The folder clips are saved to: the one chosen by the user, else Downloads\Blink Clips.
+fn download_dir(handle: &AppHandle, app: &App) -> Option<PathBuf> {
+    let chosen = app.download_dir.lock().unwrap().clone();
+    chosen.or_else(|| handle.path().download_dir().ok().map(|d| d.join("Blink Clips")))
+}
+
+#[tauri::command]
+fn get_download_dir(handle: AppHandle, app: State<'_, App>) -> Option<String> {
+    download_dir(&handle, &app).map(|d| d.to_string_lossy().into_owned())
+}
+
+/// Ask for the folder clips are saved to and remember it. Returns it, or null when cancelled.
+#[tauri::command]
+async fn choose_download_dir(handle: AppHandle, app: State<'_, App>) -> CmdResult<Option<String>> {
+    let mut dialog = handle.dialog().file().set_title("Save clips to…");
+    if let Some(s) = download_dir(&handle, &app).filter(|s| s.is_dir()) {
+        dialog = dialog.set_directory(s);
+    }
+    let Some(dir) = dialog.blocking_pick_folder().and_then(|f| f.into_path().ok()) else {
+        return Ok(None);
+    };
+    let text = dir.to_string_lossy().into_owned();
+    std::fs::write(&app.settings_file, json!({ "download_dir": text }).to_string())
+        .map_err(|e| format!("Cannot remember the folder: {e}"))?;
+    *app.download_dir.lock().unwrap() = Some(dir);
+    Ok(Some(text))
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -196,8 +231,29 @@ async fn get_home(app: State<'_, App>) -> CmdResult<Value> {
             });
         }
     }
+    // Sync Modules that keep clips on a USB drive.
+    let sync_modules: Vec<Value> = home["sync_modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| {
+            m["local_storage_enabled"].as_bool() == Some(true)
+                || m["local_storage_status"].as_str() == Some("active")
+        })
+        .filter_map(|m| {
+            let network_id = m["network_id"].as_u64()?;
+            Some(json!({
+                "id": m["id"].as_u64()?,
+                "network_id": network_id,
+                "name": m["name"].as_str().unwrap_or("Sync Module"),
+                "network_name": networks.iter().find(|n| n.0 == network_id).map(|n| n.1.clone()).unwrap_or_default(),
+                "status": m["local_storage_status"],
+            }))
+        })
+        .collect();
     Ok(json!({
         "devices": devices,
+        "sync_modules": sync_modules,
         "networks": networks.iter().map(|n| json!({"id": n.0, "name": n.1, "armed": n.2})).collect::<Vec<_>>(),
     }))
 }
@@ -259,10 +315,39 @@ async fn list_clips(app: State<'_, App>, pagination_key: Option<String>) -> CmdR
     Ok(json!({ "clips": clips, "next": next }))
 }
 
+/// The clips on the USB drive of a Sync Module, in the shape of `list_clips`. They have
+/// neither a thumbnail nor a known length.
+#[tauri::command]
+async fn list_local_clips(app: State<'_, App>, network: u64, sync: u64) -> CmdResult<Value> {
+    let m = app.blink.local_manifest(network, sync).await.map_err(err)?;
+    let manifest = blink::id_text(&m["manifest_id"]).ok_or("The Sync Module sent an unreadable clip list")?;
+    let mut clips = Vec::new();
+    for c in m["clips"].as_array().into_iter().flatten() {
+        let Some(id) = blink::id_text(&c["id"]) else {
+            continue;
+        };
+        clips.push(json!({
+            "id": format!("L{sync}-{id}"),
+            "created_at": c["created_at"],
+            "device_id": Value::Null,
+            "device_name": c["camera_name"],
+            "source": "local",
+            "watched": true,
+            "seconds": Value::Null,
+            "kb": c["size"],
+            "thumbnail": Value::Null,
+            "media": format!("/local/{network}/{sync}/{id}?m={manifest}"),
+        }));
+    }
+    Ok(json!({ "clips": clips, "next": Value::Null }))
+}
+
 #[derive(Deserialize)]
 struct DownloadItem {
     media: String,
     name: String,
+    /// Folder below the save folder, with `/` between levels.
+    sub: Option<String>,
 }
 
 fn safe_file_name(name: &str) -> String {
@@ -297,26 +382,9 @@ async fn download_clips(
     handle: AppHandle,
     app: State<'_, App>,
     items: Vec<DownloadItem>,
-    choose_folder: bool,
 ) -> CmdResult<Value> {
-    let remembered = app.download_dir.lock().unwrap().clone();
-    // Default: Downloads\Blink Clips. The folder picker is only shown on request.
-    let default_dir = handle.path().download_dir().ok().map(|d| d.join("Blink Clips"));
-    let dir = match (choose_folder, remembered.or(default_dir)) {
-        (false, Some(d)) => d,
-        (_, start) => {
-            let mut dialog = handle.dialog().file().set_title("Save clips to…");
-            if let Some(s) = start.filter(|s| s.is_dir()) {
-                dialog = dialog.set_directory(s);
-            }
-            match dialog.blocking_pick_folder().and_then(|f| f.into_path().ok()) {
-                Some(d) => d,
-                None => return Ok(json!({ "cancelled": true })),
-            }
-        }
-    };
+    let dir = download_dir(&handle, &app).ok_or("No folder to save to: choose one in Settings")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-    *app.download_dir.lock().unwrap() = Some(dir.clone());
 
     let total = items.len();
     let mut saved = 0usize;
@@ -324,8 +392,12 @@ async fn download_clips(
     for (i, item) in items.iter().enumerate() {
         match app.media.fetch(&item.media, true).await {
             Ok((_, data)) => {
-                let path = unique_path(&dir, &safe_file_name(&item.name));
-                match std::fs::write(&path, &data) {
+                let mut folder = dir.clone();
+                for part in item.sub.as_deref().unwrap_or("").split('/').filter(|p| !p.is_empty()) {
+                    folder.push(safe_file_name(part));
+                }
+                let path = unique_path(&folder, &safe_file_name(&item.name));
+                match std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, &data)) {
                     Ok(()) => saved += 1,
                     Err(e) => failed.push(format!("{}: {e}", item.name)),
                 }
@@ -364,14 +436,21 @@ struct DeleteItem {
 
 #[tauri::command]
 async fn delete_clips(app: State<'_, App>, items: Vec<DeleteItem>) -> CmdResult<()> {
-    let ids: Vec<u64> = items
+    let (local, cloud): (Vec<&DeleteItem>, Vec<&DeleteItem>) =
+        items.iter().partition(|i| i.media.starts_with("/local/"));
+    for i in local {
+        let l = server::local_ref(&i.media).ok_or("Bad clip reference")?;
+        app.blink.local_delete(l.network, l.sync, &l.manifest, &l.clip).await.map_err(err)?;
+        app.media.forget(&i.media).await;
+    }
+    let ids: Vec<u64> = cloud
         .iter()
         .map(|i| i.id.parse::<u64>().map_err(|_| format!("Bad clip id {}", i.id)))
         .collect::<Result<_, _>>()?;
     for chunk in ids.chunks(100) {
         app.blink.delete_media(chunk).await.map_err(err)?;
     }
-    for i in &items {
+    for i in cloud {
         app.media.forget(&i.media).await;
         if let Some(t) = &i.thumbnail {
             app.media.forget(t).await;
@@ -384,6 +463,12 @@ fn stop_live_inner(app: &App) {
     if let Some(s) = app.live.lock().unwrap().take() {
         s.task.abort();
         app.media.lives.lock().unwrap().remove(&s.sid);
+        if let Some(command) = s.command {
+            let blink = app.blink.clone();
+            tauri::async_runtime::spawn(async move {
+                live::command_done(&blink, s.network, command).await;
+            });
+        }
     }
 }
 
@@ -423,6 +508,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
+            let settings_file = dir.join("settings.json");
             let blink = Blink::new(dir)?;
             let media = Media::new(blink.clone(), app.path().app_cache_dir()?.join("media"));
             let port = server::start(media.clone())?;
@@ -431,7 +517,8 @@ fn main() {
                 media,
                 port,
                 live: Mutex::new(None),
-                download_dir: Mutex::new(None),
+                download_dir: Mutex::new(load_download_dir(&settings_file)),
+                settings_file,
             });
             Ok(())
         })
@@ -446,6 +533,9 @@ fn main() {
             get_home,
             refresh_snapshot,
             list_clips,
+            list_local_clips,
+            get_download_dir,
+            choose_download_dir,
             download_clips,
             open_folder,
             delete_clips,

@@ -12,13 +12,30 @@ const state = {
   next: null,
   clipsLoaded: false,
   loadingClips: false,
-  filter: "",
+  modules: [], // Sync Modules that keep clips on a USB drive
+  source: "", // "" = cloud, else "<network id>:<sync module id>"
+  hidden: new Set(), // ids of the cameras whose clips are not shown
   selected: new Set(),
   playing: null, // clip id shown in the player
   chain: null, // clip ids the player plays one after the other (a group of the grid)
   live: null, // { device, sid, player }
-  askFolder: false,
 };
+
+// Choices that are kept between runs.
+const prefs = Object.assign(
+  { group: 10, layout: "flat", tlHeight: 0, daysAsc: false, zoom: 1 },
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem("blink:prefs")) || {};
+    } catch {
+      return {};
+    }
+  })(),
+);
+function setPref(name, value) {
+  prefs[name] = value;
+  localStorage.setItem("blink:prefs", JSON.stringify(prefs));
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -58,7 +75,13 @@ function store(name, value) {
     localStorage.removeItem(storeKey(name)); // over the storage quota: go without
   }
 }
-const saveClips = () => store("clips", { clips: state.clips, next: state.next });
+const clipsKey = () => (state.source ? `clips:${state.source}` : "clips");
+const saveClips = () => store(clipsKey(), { clips: state.clips, next: state.next });
+function forgetLists() {
+  for (const k of Object.keys(localStorage)) {
+    if (k.endsWith(`:${state.account}`) && /^blink:(clips|devices|modules)/.test(k)) localStorage.removeItem(k);
+  }
+}
 const pad = (n) => String(n).padStart(2, "0");
 
 async function call(cmd, args) {
@@ -250,18 +273,20 @@ $("import-session").onclick = async () => {
 $("clear-cache").onclick = (ev) =>
   busy(ev.target, async () => {
     const bytes = await call("clear_cache");
-    localStorage.removeItem(storeKey("clips"));
-    localStorage.removeItem(storeKey("devices"));
+    forgetLists();
     const mb = bytes / (1024 * 1024);
     toast(`Cache cleared (${mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`} freed).`);
   });
 
 $("logout").onclick = async () => {
   await invoke("logout");
-  localStorage.removeItem(storeKey("clips"));
-  localStorage.removeItem(storeKey("devices"));
+  forgetLists();
   state.clips = [];
   state.devices = [];
+  state.modules = [];
+  state.source = "";
+  state.hidden.clear();
+  tl.start = tl.end = null;
   state.clipsLoaded = false;
   state.selected.clear();
   showLogin();
@@ -278,8 +303,10 @@ async function enterApp() {
   const devices = stored("devices");
   if (Array.isArray(devices)) {
     state.devices = devices;
+    state.modules = stored("modules") || [];
     renderCameras();
     renderFilter();
+    renderSource();
   }
   showView("cameras");
   loadCameras();
@@ -293,6 +320,7 @@ function showView(name) {
   }
   $("view-cameras").hidden = name !== "cameras";
   $("view-clips").hidden = name !== "clips";
+  $("calendar").hidden = name !== "clips";
   if (name !== "clips") $("tl-video").pause();
   if (name === "clips" && !state.clipsLoaded) openClips();
 }
@@ -306,9 +334,12 @@ async function loadCameras() {
   try {
     const home = await call("get_home");
     state.devices = home.devices;
+    state.modules = home.sync_modules || [];
     store("devices", state.devices);
+    store("modules", state.modules);
     renderCameras();
     renderFilter();
+    renderSource();
   } catch (e) {
     toast(e.message, { error: true });
   }
@@ -376,35 +407,93 @@ function snapshot(device, button) {
 $("cameras-refresh").onclick = (ev) => busy(ev.target, loadCameras);
 
 function showClipsFor(device) {
-  state.filter = String(device.id);
-  $("clip-filter").value = state.filter;
+  state.hidden = new Set([...cameraList().keys()].filter((id) => id !== String(device.id)));
   showView("clips");
-  if (state.clipsLoaded) {
-    renderClips();
-    fillFiltered();
-  }
+  if (state.clipsLoaded) filterChanged();
+  else renderFilter();
 }
 
 // ------------------------------------------------------------------ clips
 
+// The camera of a clip. A clip from a Sync Module only carries the camera's name.
+const camId = (c) => (c.device_id != null ? String(c.device_id) : `n:${c.device_name || ""}`);
+
+// id -> name of every camera: those of the account, then those only known from clips.
+function cameraList() {
+  const all = new Map(state.devices.map((d) => [String(d.id), d.name]));
+  for (const c of state.clips) {
+    if (!all.has(camId(c))) all.set(camId(c), c.device_name || "Camera");
+  }
+  return all;
+}
+
+// The camera menu mirrors `state.hidden`: all cameras, one camera, or some of them
+// (chosen with the coloured keys of the timeline).
 function renderFilter() {
   const sel = $("clip-filter");
+  const all = cameraList();
+  const shown = [...all.keys()].filter((id) => !state.hidden.has(id));
+  const value = !state.hidden.size ? "" : shown.length === 1 ? shown[0] : "*";
   sel.replaceChildren(
     h("option", { value: "" }, "All cameras"),
-    ...state.devices.map((d) => h("option", { value: String(d.id) }, d.name)),
+    ...[...all].map(([id, name]) => h("option", { value: id }, name)),
+    value === "*" ? h("option", { value: "*" }, `${shown.length} of ${all.size} cameras`) : null,
   );
-  sel.value = state.filter;
+  sel.value = value;
+  $("filter-reset").hidden = !state.hidden.size;
+}
+
+function filterChanged() {
+  state.selected.clear();
+  renderFilter();
+  renderClips();
+  fillFiltered();
 }
 
 $("clip-filter").onchange = (ev) => {
-  state.filter = ev.target.value;
+  const v = ev.target.value;
+  if (v === "*") return;
+  state.hidden = new Set(v ? [...cameraList().keys()].filter((id) => id !== v) : []);
+  filterChanged();
+};
+$("filter-reset").onclick = () => {
+  state.hidden.clear();
+  filterChanged();
+};
+function toggleCamera(id) {
+  if (!state.hidden.delete(id)) state.hidden.add(id);
+  filterChanged();
+}
+
+// Where the clips come from: Blink's cloud, or the USB drive of a Sync Module.
+function renderSource() {
+  const sel = $("clip-source");
+  sel.replaceChildren(
+    h("option", { value: "" }, "Cloud"),
+    ...state.modules.map((m) =>
+      h("option", { value: `${m.network_id}:${m.id}` }, `Local storage · ${m.network_name || m.name}`),
+    ),
+  );
+  sel.value = state.source;
+  if (sel.value !== state.source) sel.value = state.source = "";
+  sel.hidden = !state.modules.length;
+}
+$("clip-source").onchange = (ev) => {
+  closePlayer();
+  tlStop();
+  state.source = ev.target.value;
+  state.clips = [];
+  state.next = null;
   state.selected.clear();
+  state.hidden.clear();
+  tl.start = tl.end = null;
+  renderFilter();
   renderClips();
-  fillFiltered();
+  openClips();
 };
 
 const visibleClips = () =>
-  state.filter ? state.clips.filter((c) => String(c.device_id) === state.filter) : state.clips;
+  state.hidden.size ? state.clips.filter((c) => !state.hidden.has(camId(c))) : state.clips;
 const clipById = (id) => state.clips.find((c) => c.id === id);
 
 function clipDate(c) {
@@ -424,14 +513,43 @@ const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numer
 // First visit of the clips tab: show the list saved by the last run, then ask
 // Blink only for what changed since.
 async function openClips() {
-  const saved = stored("clips");
+  const saved = stored(clipsKey());
   if (!saved || !Array.isArray(saved.clips) || !saved.clips.length) return reloadClips();
   state.clips = saved.clips;
   state.next = saved.next || null;
   state.clipsLoaded = true;
+  renderFilter();
   renderClips();
-  await refreshRecentClips();
+  await (state.source ? loadLocalClips() : refreshRecentClips());
   fillFiltered();
+}
+
+// A Sync Module sends its whole list at once. That takes a few seconds, and each clip
+// is uploaded by the module when it is first played or saved.
+async function loadLocalClips() {
+  if (state.loadingClips) return;
+  const source = state.source;
+  state.loadingClips = true;
+  renderMore();
+  try {
+    const [network, sync] = source.split(":").map(Number);
+    const r = await call("list_local_clips", { network, sync });
+    if (state.source !== source) return;
+    const byName = new Map(state.devices.map((d) => [d.name, d.id]));
+    for (const c of r.clips) c.device_id = byName.get(c.device_name) ?? null;
+    state.clips = r.clips.sort((a, b) => clipDate(b) - clipDate(a));
+    state.next = null;
+    const ids = new Set(state.clips.map((c) => c.id));
+    for (const id of [...state.selected]) if (!ids.has(id)) state.selected.delete(id);
+    saveClips();
+  } catch (e) {
+    toast(e.message, { error: true });
+  } finally {
+    state.loadingClips = false;
+    renderFilter();
+    renderClips();
+    renderMore();
+  }
 }
 
 // Recorded clips never change, so only the top of the list can differ from the saved
@@ -473,6 +591,7 @@ async function refreshRecentClips() {
     toast(`Showing the saved clip list. ${e.message}`, { error: true });
   } finally {
     state.loadingClips = false;
+    renderFilter();
     renderClips();
     renderMore();
   }
@@ -484,7 +603,7 @@ async function reloadClips() {
   state.selected.clear();
   state.clipsLoaded = true;
   renderClips();
-  await loadMoreClips();
+  await (state.source ? loadLocalClips() : loadMoreClips());
   fillFiltered();
 }
 
@@ -498,6 +617,7 @@ async function loadMoreClips() {
     state.clips.push(...r.clips.filter((c) => c.id && !known.has(c.id)));
     state.next = r.next && r.clips.length ? r.next : null;
     saveClips();
+    renderFilter();
     renderClips();
   } catch (e) {
     toast(e.message, { error: true });
@@ -511,15 +631,18 @@ async function loadMoreClips() {
 // With a camera filter, keep fetching pages until there is something to show.
 async function fillFiltered() {
   let guard = 0;
-  while (state.filter && state.next && visibleClips().length < 24 && guard++ < 8) {
+  while (state.hidden.size && state.next && visibleClips().length < 24 && guard++ < 8) {
     await loadMoreClips();
   }
 }
 
 function renderMore() {
   const el = $("clips-more");
+  $("clip-source").disabled = state.loadingClips;
   if (state.loadingClips) {
-    el.replaceChildren(h("span", { class: "spin" }, "Loading clips…"));
+    el.replaceChildren(
+      h("span", { class: "spin" }, state.source ? "Asking the Sync Module for its clips…" : "Loading clips…"),
+    );
   } else if (state.next) {
     el.replaceChildren(h("button", { onclick: loadMoreClips }, "Load older clips"));
   } else {
@@ -528,6 +651,7 @@ function renderMore() {
 }
 
 function renderClips() {
+  renderCalendar();
   if (tl.on) {
     renderTimeline();
     updateSelectionUi();
@@ -537,14 +661,14 @@ function renderClips() {
   const clips = visibleClips();
   const groups = new Map();
   for (const c of clips) {
-    const key = dayFmt.format(clipDate(c));
+    const key = dayStart(clipTime(c));
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(c);
   }
   const nodes = [];
   for (const [day, list] of groups) {
     nodes.push(
-      h("div", { class: "day" }, day),
+      h("div", { class: "day", "data-day": day }, dayFmt.format(new Date(day))),
       h(
         "div",
         { class: "grid clips" },
@@ -559,21 +683,35 @@ function renderClips() {
   updateSelectionUi();
 }
 
-// Clips that start within the same 10 seconds are one event seen by several
-// cameras: they are shown together. `list` is in display order, newest first.
-const BURST_MS = 10000;
+// Clips that follow each other within the chosen delay are one event seen by several
+// cameras: they are shown together. A delivery crosses the cameras in seconds, an
+// animal may take minutes, hence the choice. `list` is in display order, newest first.
+const GROUP_CHOICES = [
+  [0, "Off"],
+  [10, "10 s"],
+  [20, "20 s"],
+  [30, "30 s"],
+  [60, "1 min"],
+  [120, "2 min"],
+  [300, "5 min"],
+  [600, "10 min"],
+];
+$("clip-group").replaceChildren(...GROUP_CHOICES.map(([v, label]) => h("option", { value: String(v) }, label)));
+$("clip-group").value = String(prefs.group);
+$("clip-group").onchange = (ev) => {
+  setPref("group", Number(ev.target.value));
+  renderClips();
+};
 function burstsOf(list) {
+  const gap = prefs.group * 1000;
   const bursts = [];
-  let anchor = 0;
+  let before = 0;
   for (const c of list) {
     const t = clipDate(c).getTime();
     const last = bursts[bursts.length - 1];
-    if (last && Math.abs(anchor - t) <= BURST_MS) {
-      last.push(c);
-    } else {
-      bursts.push([c]);
-      anchor = t;
-    }
+    if (last && gap && Math.abs(before - t) <= gap) last.push(c);
+    else bursts.push([c]);
+    before = t;
   }
   return bursts;
 }
@@ -597,7 +735,7 @@ function burstBox(clips) {
   const chain = [...clips].sort((a, b) => clipDate(a) - clipDate(b)).map((c) => c.id);
   return h(
     "div",
-    { class: `burst n${Math.min(clips.length, 4)}` },
+    { class: `burst n${Math.min(clips.length, 4)}`, "data-ids": chain.join(",") },
     clips.map(clipCard),
     h(
       "div",
@@ -634,15 +772,22 @@ function clipCard(c) {
     "div",
     {
       class: `card clip${state.selected.has(c.id) ? " selected" : ""}${c.watched ? "" : " unwatched"}`,
+      "data-id": c.id,
       onclick: () => openPlayer(c.id),
     },
     h(
       "div",
       { class: "thumb" },
-      c.thumbnail ? h("img", { src: mediaUrl(c.thumbnail, true), alt: "", loading: "lazy" }) : null,
+      c.thumbnail
+        ? h("img", { src: mediaUrl(c.thumbnail, true), alt: "", loading: "lazy" })
+        : h("div", { class: "no-thumb" }, c.device_name || ""),
       h("div", { class: "play" }, "▶"),
       check,
-      c.seconds ? h("span", { class: "badge" }, `${c.seconds}s`) : null,
+      c.seconds
+        ? h("span", { class: "badge" }, `${c.seconds}s`)
+        : c.kb
+          ? h("span", { class: "badge" }, `${(c.kb / 1024).toFixed(1)} MB`)
+          : null,
     ),
     h(
       "div",
@@ -662,7 +807,8 @@ function updateSelectionUi() {
   $("clips-download").textContent = n ? `Download (${n})` : "Download";
   $("clips-delete").textContent = n ? `Delete (${n})` : "Delete";
   $("clips-select-all").textContent = n && n >= shown ? "Select none" : "Select all";
-  $("clip-count").textContent = `${shown} clip${shown === 1 ? "" : "s"}${state.next ? " loaded" : ""}`;
+  const of = state.hidden.size ? ` of ${state.clips.length}` : "";
+  $("clip-count").textContent = `${shown}${of} clip${shown === 1 && !of ? "" : "s"}${state.next ? " loaded" : ""}`;
 }
 
 $("clips-select-all").onclick = () => {
@@ -684,27 +830,39 @@ $("clips").addEventListener("scroll", (ev) => {
   }
 });
 
+// Where a clip goes below the save folder, and under which name.
+const LAYOUTS = [
+  ["flat", "All clips in one folder"],
+  ["camera", "A folder per camera"],
+  ["day", "A folder per day"],
+  ["backup", "Like a Sync Module backup (blink_backup\\YY-MM, UTC)"],
+];
+function savePlace(c) {
+  const d = clipDate(c);
+  if (prefs.layout === "backup") {
+    // blink_backup/20-09/01-20-21-38_Outdoor_1234567.mp4: day, time (UTC), camera, id.
+    const yy = pad(d.getUTCFullYear() % 100);
+    return {
+      sub: `blink_backup/${yy}-${pad(d.getUTCMonth() + 1)}`,
+      name:
+        `${pad(d.getUTCDate())}-${pad(d.getUTCHours())}-${pad(d.getUTCMinutes())}-${pad(d.getUTCSeconds())}` +
+        `_${c.device_name || "Camera"}_${c.device_id ?? c.id}`,
+    };
+  }
+  const day = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const sub = prefs.layout === "camera" ? c.device_name || "Camera" : prefs.layout === "day" ? day : "";
+  return { sub, name: clipName(c) };
+}
+
 async function downloadClips(clips) {
   if (!clips.length) return;
-  toast(`Downloading ${clips.length} clip${clips.length === 1 ? "" : "s"}…`, { sticky: true });
+  toast(`Saving ${clips.length} clip${clips.length === 1 ? "" : "s"}…`, { sticky: true });
   const r = await call("download_clips", {
-    items: clips.map((c) => ({ media: c.media, name: clipName(c) })),
-    chooseFolder: state.askFolder,
+    items: clips.map((c) => ({ media: c.media, ...savePlace(c) })),
   });
-  if (r.cancelled) {
-    $("toast").hidden = true;
-    return;
-  }
-  state.askFolder = false;
   const actions = [
     { label: "Open folder", run: () => invoke("open_folder", { path: r.dir }) },
-    {
-      label: "Change folder",
-      run: () => {
-        state.askFolder = true;
-        toast("The next download will ask for a folder.");
-      },
-    },
+    { label: "Change folder", run: openSettings },
   ];
   if (r.failed.length) {
     toast(`Saved ${r.saved}, failed ${r.failed.length}: ${r.failed[0]}`, { error: true, actions });
@@ -713,17 +871,39 @@ async function downloadClips(clips) {
   }
 }
 
+// --------------------------------------------------------------- settings
+
+async function openSettings() {
+  $("toast").hidden = true;
+  $("settings-layout").replaceChildren(...LAYOUTS.map(([v, label]) => h("option", { value: v }, label)));
+  $("settings-layout").value = prefs.layout;
+  $("settings-dir").textContent = (await call("get_download_dir").catch(() => null)) || "No folder chosen";
+  $("settings").hidden = false;
+}
+$("open-settings").onclick = openSettings;
+$("settings-close").onclick = () => ($("settings").hidden = true);
+$("settings-layout").onchange = (ev) => setPref("layout", ev.target.value);
+$("settings-change").onclick = (ev) =>
+  busy(ev.target, async () => {
+    const dir = await call("choose_download_dir");
+    if (dir) $("settings-dir").textContent = dir;
+  });
+$("settings-open").onclick = () =>
+  invoke("open_folder", { path: $("settings-dir").textContent }).catch(() =>
+    toast("This folder does not exist yet: it is created with the first saved clip.", { error: true }),
+  );
+
 listen("download-progress", (ev) => {
   const { done, total } = ev.payload;
-  if (total > 1 && done < total) toast(`Downloading ${done} / ${total}…`, { sticky: true });
+  if (total > 1 && done < total) toast(`Saving ${done} / ${total}…`, { sticky: true });
 });
 
 async function deleteClips(clips) {
   if (!clips.length) return false;
   const ok = await confirmDelete(
     clips.length === 1
-      ? `Delete this clip (${clipName(clips[0])}) from your Blink account? This cannot be undone.`
-      : `Delete ${clips.length} clips from your Blink account? This cannot be undone.`,
+      ? `Delete this clip (${clipName(clips[0])}) from ${state.source ? "the Sync Module" : "your Blink account"}? This cannot be undone.`
+      : `Delete ${clips.length} clips from ${state.source ? "the Sync Module" : "your Blink account"}? This cannot be undone.`,
   );
   if (!ok) return false;
   try {
@@ -931,7 +1111,7 @@ function setClipsMode(mode) {
   for (const b of $("clips-mode").children) b.classList.toggle("on", b.dataset.mode === mode);
   $("clips").hidden = tl.on;
   $("timeline").hidden = !tl.on;
-  for (const id of ["clips-select-all", "clips-download", "clips-delete"]) $(id).hidden = tl.on;
+  for (const id of ["clips-select-all", "clips-download", "clips-delete", "clip-group-label"]) $(id).hidden = tl.on;
   if (!tl.on) tlStop();
   renderClips();
 }
@@ -939,17 +1119,15 @@ for (const b of $("clips-mode").children) b.onclick = () => setClipsMode(b.datas
 
 function renderTimeline() {
   const clips = visibleClips();
-  // A colour per camera of the account, the same whatever the filter.
-  const all = new Map(state.devices.map((d) => [String(d.id), d.name]));
-  for (const c of state.clips) {
-    if (!all.has(String(c.device_id))) all.set(String(c.device_id), c.device_name || "Camera");
-  }
-  const shown = new Set(clips.map((c) => String(c.device_id)));
+  // A colour per camera, the same whatever is hidden. Hidden cameras keep their key in
+  // the legend, where a click brings them back, but lose their lane.
+  const withClips = new Set(state.clips.map(camId));
   tl.cameras = new Map();
-  [...all].forEach(([id, name], i) => {
-    if (shown.has(id)) {
-      tl.cameras.set(id, { name, color: CAM_COLORS[i % CAM_COLORS.length], row: tl.cameras.size });
-    }
+  let row = 0;
+  [...cameraList()].forEach(([id, name], i) => {
+    if (!withClips.has(id)) return;
+    const hidden = state.hidden.has(id);
+    tl.cameras.set(id, { name, color: CAM_COLORS[i % CAM_COLORS.length], hidden, row: hidden ? -1 : row++ });
   });
   if (tl.start == null && clips.length) {
     tl.start = dayStart(clipTime(clips[0])); // the latest day with clips
@@ -962,11 +1140,12 @@ function renderTimeline() {
     if (!byDay.has(day)) byDay.set(day, []);
     byDay.get(day).push(c);
   }
-  const height = Math.max(tl.cameras.size, 2) * LANE + 7;
+  const height = Math.max(row, 2) * LANE + 7;
   tl.blocks = new Map();
-  tl.days = [...byDay].map(([day, list]) => {
+  const days = [...byDay].sort((a, b) => (prefs.daysAsc ? a[0] - b[0] : b[0] - a[0]));
+  tl.days = days.map(([day, list]) => {
     const items = list.map((c) => {
-      const cam = tl.cameras.get(String(c.device_id));
+      const cam = tl.cameras.get(camId(c));
       const f0 = (clipTime(c) - day) / DAY_MS;
       const f1 = f0 + ((c.seconds || 0) * 1000) / DAY_MS;
       const el = h("div", {
@@ -1009,28 +1188,98 @@ function renderTimeline() {
     return d;
   });
 
+  $("tl-legend").replaceChildren(
+    ...[...tl.cameras].map(([id, cam]) =>
+      h(
+        "button",
+        {
+          class: `tl-key${cam.hidden ? " off" : ""}`,
+          title: cam.hidden ? `Show the clips of ${cam.name}` : `Hide the clips of ${cam.name}`,
+          onclick: () => toggleCamera(id),
+        },
+        h("i", { style: `background:${cam.color}` }),
+        cam.name,
+      ),
+    ),
+    state.hidden.size ? h("button", { class: "link", onclick: () => $("filter-reset").click() }, "Show all") : null,
+    h("span", { class: "spacer" }),
+    h("span", { class: "muted" }, "Drag on a ribbon or move the markers to choose what plays; click a clip to play it"),
+  );
+  // Every hour is marked once the ribbon is wide enough.
+  const step = prefs.zoom >= 4 ? 1 : 3;
+  const hours = Array.from({ length: 24 / step }, (_, i) => i * step);
   const top = h(
     "div",
     { class: "tl-row tl-top" },
-    h(
-      "div",
-      { class: "tl-legend" },
-      [...tl.cameras.values()].map((cam) => h("span", {}, h("i", { style: `background:${cam.color}` }), cam.name)),
-      h("span", { class: "spacer" }),
-      h("span", { class: "muted" }, "Drag on a ribbon or move the markers to choose what plays; click a clip to play it"),
-    ),
-    h("span", {}),
+    h("span", { class: "tl-label" }),
     h(
       "div",
       { class: "tl-axis" },
-      [0, 3, 6, 9, 12, 15, 18, 21].map((hr) => h("span", { style: `left:${(hr / 24) * 100}%` }, `${pad(hr)}:00`)),
+      hours.map((hr) => h("span", { style: `left:${(hr / 24) * 100}%` }, `${pad(hr)}:00`)),
     ),
   );
+  const inner = h("div", { class: "tl-inner", style: `--zoom:${prefs.zoom}` }, top, tl.days.map((d) => d.row));
   $("tl-days").replaceChildren(
-    ...(clips.length ? [top, ...tl.days.map((d) => d.row)] : state.loadingClips ? [] : [h("div", { class: "empty" }, "No clips.")]),
+    ...(clips.length
+      ? [inner]
+      : state.loadingClips
+        ? []
+        : [h("div", { class: "empty" }, state.hidden.size ? "No clips for the cameras shown." : "No clips.")]),
   );
+  $("tl-days-order").textContent = prefs.daysAsc ? "Days: oldest on top" : "Days: newest on top";
+  $("tl-zoom").textContent = `${prefs.zoom}×`;
+  $("tl-zoom-out").disabled = prefs.zoom <= ZOOMS[0];
+  $("tl-zoom-in").disabled = prefs.zoom >= ZOOMS[ZOOMS.length - 1];
   updateRange();
   movePlayhead();
+}
+
+// Widen the ribbons (they then scroll sideways), keeping the middle of the view in place.
+const ZOOMS = [1, 2, 4, 8, 16];
+function setZoom(delta) {
+  const z = ZOOMS[ZOOMS.indexOf(prefs.zoom) + delta];
+  if (!z) return;
+  const el = $("tl-days");
+  const label = 152;
+  const mid = (el.scrollLeft + (el.clientWidth - label) / 2) / Math.max(1, el.scrollWidth - label);
+  setPref("zoom", z);
+  renderTimeline();
+  el.scrollLeft = mid * (el.scrollWidth - label) - (el.clientWidth - label) / 2;
+}
+$("tl-zoom-out").onclick = () => setZoom(-1);
+$("tl-zoom-in").onclick = () => setZoom(1);
+$("tl-days-order").onclick = () => {
+  setPref("daysAsc", !prefs.daysAsc);
+  renderTimeline();
+};
+
+// The bar under the player: drag it to make the player taller or smaller.
+function setStageHeight(px) {
+  if (px) $("tl-video").style.height = `${Math.round(Math.min(Math.max(px, 110), innerHeight - 300))}px`;
+  else $("tl-video").style.height = "";
+}
+setStageHeight(prefs.tlHeight);
+{
+  const bar = $("tl-resize");
+  let from = null;
+  bar.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    from = { y: ev.clientY, h: $("tl-video").offsetHeight };
+    bar.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  });
+  bar.addEventListener("pointermove", (ev) => from && setStageHeight(from.h + ev.clientY - from.y));
+  const end = () => {
+    if (from) setPref("tlHeight", $("tl-video").offsetHeight);
+    from = null;
+  };
+  bar.addEventListener("pointerup", end);
+  bar.addEventListener("pointercancel", end);
+  bar.addEventListener("dblclick", () => {
+    setPref("tlHeight", 0);
+    setStageHeight(0);
+  });
+  addEventListener("resize", () => setStageHeight(prefs.tlHeight));
 }
 
 // The clips between the markers, in playing order.
@@ -1059,15 +1308,16 @@ function updateRange() {
   }
   const q = tl.start == null ? [] : tlQueue();
   const secs = q.reduce((n, c) => n + (c.seconds || 0), 0);
-  const length = secs >= 90 ? `${Math.round(secs / 60)} min` : `${secs} s`;
+  // Clips from a Sync Module have no known length.
+  const length = !secs ? "" : secs >= 90 ? `${Math.round(secs / 60)} min` : `${secs} s`;
   $("tl-summary").textContent = q.length
-    ? `${momentText(tl.start)} → ${momentText(tl.end - 1)} · ${q.length} clip${q.length === 1 ? "" : "s"} · ${length}`
+    ? `${momentText(tl.start)} → ${momentText(tl.end - 1)} · ${q.length} clip${q.length === 1 ? "" : "s"}${length && ` · ${length}`}`
     : "";
   $("tl-play").disabled = !q.length;
   $("tl-play").textContent = q.length
-    ? `▶  Play ${q.length} clip${q.length === 1 ? "" : "s"} (${length})`
+    ? `▶  Play ${q.length} clip${q.length === 1 ? "" : "s"}${length && ` (${length})`}`
     : "No clips between the markers";
-  $("tl-order").textContent = tl.reverse ? "Newest first" : "Oldest first";
+  $("tl-order").textContent = tl.reverse ? "Play: newest first" : "Play: oldest first";
   updateNow();
 }
 
@@ -1089,7 +1339,7 @@ function tlPlay(c) {
   const block = tl.blocks.get(c.id);
   if (block) {
     block.classList.add("on");
-    block.parentElement.scrollIntoView({ block: "nearest" });
+    block.parentElement.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   $("tl-idle").hidden = true;
   const v = $("tl-video");
@@ -1218,7 +1468,7 @@ function showTip(hit, ev) {
   const c = hit.c;
   if (tipFor !== c.id) {
     tipFor = c.id;
-    const cam = tl.cameras.get(String(c.device_id));
+    const cam = tl.cameras.get(camId(c));
     tip.replaceChildren(
       c.thumbnail ? h("img", { src: mediaUrl(c.thumbnail, true), alt: "" }) : "",
       h(
@@ -1300,9 +1550,186 @@ $("tl-days").addEventListener("scroll", (ev) => {
   }
 });
 
+// --------------------------------------------------------------- calendar
+
+// A month in the side column: the days with clips are marked, and a click goes there.
+const cal = { month: null };
+const monthFmt = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+const weekdayFmt = new Intl.DateTimeFormat(undefined, { weekday: "narrow" });
+const firstWeekday = (() => {
+  try {
+    const loc = new Intl.Locale(navigator.language);
+    return ((loc.getWeekInfo ? loc.getWeekInfo() : loc.weekInfo).firstDay || 1) % 7; // 0 = Sunday
+  } catch {
+    return 1;
+  }
+})();
+
+function renderCalendar() {
+  const counts = new Map();
+  for (const c of visibleClips()) {
+    const day = dayStart(clipTime(c));
+    counts.set(day, (counts.get(day) || 0) + 1);
+  }
+  const days = [...counts.keys()];
+  if (cal.month == null) cal.month = new Date(days.length ? Math.max(...days) : Date.now());
+  const y = cal.month.getFullYear();
+  const m = cal.month.getMonth();
+  const most = Math.max(1, ...counts.values());
+  const today = dayStart(Date.now());
+  const cells = [];
+  for (let i = 0; i < 7; i++) {
+    // 2023-01-01 was a Sunday.
+    cells.push(h("span", { class: "cal-wd" }, weekdayFmt.format(new Date(2023, 0, 1 + ((firstWeekday + i) % 7)))));
+  }
+  const lead = (new Date(y, m, 1).getDay() - firstWeekday + 7) % 7;
+  for (let i = 0; i < lead; i++) cells.push(h("span", {}));
+  const last = new Date(y, m + 1, 0).getDate();
+  for (let d = 1; d <= last; d++) {
+    const day = new Date(y, m, d).getTime();
+    const n = counts.get(day) || 0;
+    cells.push(
+      h(
+        "button",
+        {
+          class: `cal-day${n ? " has" : ""}${day === today ? " today" : ""}`,
+          disabled: !n,
+          title: n ? `${dayFmt.format(new Date(day))}: ${n} clip${n === 1 ? "" : "s"}` : null,
+          style: n ? `--fill:${Math.round(25 + (n / most) * 60)}%` : null,
+          onclick: () => goToDay(day),
+        },
+        String(d),
+      ),
+    );
+  }
+  const step = (delta) => () => {
+    cal.month = new Date(y, m + delta, 1);
+    renderCalendar();
+  };
+  const oldest = days.length ? Math.min(...days) : null;
+  $("calendar").replaceChildren(
+    ...[
+    h(
+      "div",
+      { class: "cal-head" },
+      h("button", { title: "Previous month", onclick: step(-1) }, "‹"),
+      h("strong", {}, monthFmt.format(cal.month)),
+      h("button", { title: "Next month", onclick: step(1) }, "›"),
+    ),
+    h("div", { class: "cal-grid" }, cells),
+    state.next && oldest != null
+      ? h(
+          "div",
+          { class: "cal-foot muted small" },
+          `Loaded back to ${shortDayFmt.format(new Date(oldest))}. `,
+          h("button", { class: "link", disabled: state.loadingClips, onclick: loadMoreClips }, "Load older"),
+        )
+      : null,
+    ].filter(Boolean),
+  );
+}
+
+function goToDay(day) {
+  if (tl.on) {
+    const d = tl.days.find((x) => x.day === day);
+    if (!d) return;
+    tl.start = day;
+    tl.end = day + DAY_MS;
+    updateRange();
+    d.row.scrollIntoView({ block: "center", behavior: "smooth" });
+  } else {
+    const head = $("clips").querySelector(`.day[data-day="${day}"]`);
+    if (head) head.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+}
+
+// ----------------------------------------------------------- context menu
+
+function closeMenu() {
+  $("menu").hidden = true;
+}
+function showMenu(ev, items) {
+  const menu = $("menu");
+  menu.replaceChildren(
+    ...items.filter(Boolean).map((it) =>
+      h(
+        "button",
+        {
+          class: it.danger ? "danger" : "",
+          onclick: () => {
+            closeMenu();
+            it.run();
+          },
+        },
+        it.label,
+      ),
+    ),
+  );
+  menu.hidden = false;
+  menu.style.left = `${Math.max(4, Math.min(ev.clientX, innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(ev.clientY, innerHeight - menu.offsetHeight - 4))}px`;
+}
+const saveNow = (clips) => downloadClips(clips).catch((e) => toast(e.message, { error: true }));
+
+// Right click on a clip (a card, a block of the timeline, a playing video): save it.
+document.addEventListener("contextmenu", (ev) => {
+  closeMenu();
+  const t = ev.target;
+  if (t.tagName === "INPUT" || t.id === "live-video") return;
+  ev.preventDefault();
+  const card = t.closest(".clip[data-id]");
+  const inTimeline = t.closest("#tl-days");
+  let clip = null;
+  if (card) clip = clipById(card.dataset.id);
+  else if (inTimeline) clip = (clipAt(ev) || {}).c;
+  else if (t.id === "tl-video") clip = clipById(tl.current);
+  else if (t.id === "player-video") clip = clipById(state.playing);
+  if (!clip) return;
+  showTip(null);
+  const burst = card && card.closest(".burst");
+  const group = burst ? burst.dataset.ids.split(",").map(clipById).filter(Boolean) : [];
+  const picked = state.selected.has(clip.id) ? [...state.selected].map(clipById).filter(Boolean) : [];
+  showMenu(ev, [
+    { label: `Save this clip (${clip.device_name || "clip"}, ${timeFmt.format(clipDate(clip))})`, run: () => saveNow([clip]) },
+    group.length > 1 && { label: `Save the ${group.length} clips of this group`, run: () => saveNow(group) },
+    picked.length > 1 && { label: `Save the ${picked.length} selected clips`, run: () => saveNow(picked) },
+    (card || inTimeline) && {
+      label: "Play",
+      run: () => {
+        if (!inTimeline) return openPlayer(clip.id);
+        if (clipTime(clip) < tl.start || clipTime(clip) >= tl.end) {
+          tl.start = dayStart(clipTime(clip));
+          tl.end = tl.start + DAY_MS;
+          updateRange();
+        }
+        tlPlay(clip);
+      },
+    },
+    { label: "Save folder and layout…", run: openSettings },
+    {
+      label: "Delete…",
+      danger: true,
+      run: async () => {
+        const playing = tl.current === clip.id;
+        if (!(await deleteClips([clip]))) return;
+        if (playing) tlStop();
+        if (state.playing === clip.id) closePlayer();
+      },
+    },
+  ]);
+});
+document.addEventListener("pointerdown", (ev) => ev.target.closest("#menu") || closeMenu(), true);
+document.addEventListener("scroll", closeMenu, true);
+addEventListener("blur", closeMenu);
+
 // --------------------------------------------------------------- keyboard
 
 document.addEventListener("keydown", (ev) => {
+  if (!$("menu").hidden && ev.key === "Escape") return closeMenu();
+  if (!$("settings").hidden) {
+    if (ev.key === "Escape") $("settings").hidden = true;
+    return;
+  }
   if (!$("pass").hidden) {
     if (ev.key === "Escape") $("pass-cancel").click();
     return;
@@ -1322,10 +1749,6 @@ document.addEventListener("keydown", (ev) => {
     else if (ev.key === "ArrowRight") tlStep(1);
   }
 });
-document.addEventListener("contextmenu", (ev) => {
-  if (!["INPUT", "VIDEO"].includes(ev.target.tagName)) ev.preventDefault();
-});
-
 enterApp().catch((e) => {
   showLogin();
   toast(String(e), { error: true });

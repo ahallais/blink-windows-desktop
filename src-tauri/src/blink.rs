@@ -588,6 +588,75 @@ impl Blink {
         )
         .await
     }
+
+    // -------------------------------------------------------- local storage
+    // Clips kept on the USB drive of a Sync Module. The module is asked for its list
+    // (the "manifest"), then for each clip to be uploaded before it can be fetched.
+
+    fn local_base(acct: u64, network: u64, sync: u64) -> String {
+        format!("/api/v1/accounts/{acct}/networks/{network}/sync_modules/{sync}/local_storage/manifest")
+    }
+
+    /// Returns `{ manifest_id, clips: [{ id, camera_name, created_at, size }] }`.
+    pub async fn local_manifest(&self, network: u64, sync: u64) -> Result<Value> {
+        let base = Self::local_base(self.account_id().await?, network, sync);
+        let j = self.json(Method::POST, &format!("{base}/request"), None).await?;
+        let request = id_text(&j["id"]).ok_or_else(|| anyhow!("The Sync Module did not accept the request"))?;
+        for attempt in 0..10u64 {
+            tokio::time::sleep(Duration::from_secs(1 + attempt.min(4))).await;
+            let r = self.send(Method::GET, &format!("{base}/request/{request}"), None).await?;
+            if r.status().is_success() {
+                let j: Value = r.json().await.unwrap_or(Value::Null);
+                if j["clips"].is_array() {
+                    return Ok(j);
+                }
+            }
+        }
+        bail!("The Sync Module did not send its clip list in time. Is its USB drive plugged in?")
+    }
+
+    /// Have the Sync Module upload one clip, then download it.
+    pub async fn local_clip(&self, network: u64, sync: u64, manifest: &str, clip: &str) -> Result<bytes::Bytes> {
+        let base = Self::local_base(self.account_id().await?, network, sync);
+        let path = format!("{base}/{manifest}/clip/request/{clip}");
+        let j = self.json(Method::POST, &path, None).await?;
+        if let Some(command) = j["id"].as_u64() {
+            // The download below tells whether the upload worked.
+            let _ = self.wait_command(network, command, 60).await;
+        }
+        for attempt in 0..6u64 {
+            let r = self.send(Method::GET, &path, None).await?;
+            if r.status().is_success() {
+                let data = r.bytes().await?;
+                if data.len() > 1024 {
+                    return Ok(data);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2 + attempt * 2)).await;
+        }
+        bail!("The Sync Module did not send the clip")
+    }
+
+    pub async fn local_delete(&self, network: u64, sync: u64, manifest: &str, clip: &str) -> Result<()> {
+        let base = Self::local_base(self.account_id().await?, network, sync);
+        let r = self
+            .send(Method::POST, &format!("{base}/{manifest}/clip/delete/{clip}"), None)
+            .await?;
+        if !r.status().is_success() {
+            bail!("The Sync Module refused the deletion (HTTP {})", r.status().as_u16());
+        }
+        Ok(())
+    }
+}
+
+/// An id that Blink sends as a number or as a string, as text made of letters and digits.
+pub fn id_text(v: &Value) -> Option<String> {
+    let s = match v {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(s)
 }
 
 const EXPORT_FORMAT: &str = "blink-viewer-session";

@@ -83,6 +83,10 @@ impl Media {
         if !path.starts_with('/') || path.starts_with("//") {
             bail!("Invalid media path");
         }
+        // A clip on a Sync Module is `/local/<network>/<module>/<clip>?m=<manifest>`. The
+        // manifest id changes each time the list is read, so it is not part of the key.
+        let local = local_ref(path);
+        let path = if local.is_some() { path.split('?').next().unwrap_or(path) } else { path };
         if let Some(hit) = self
             .cache
             .lock()
@@ -105,17 +109,25 @@ impl Media {
                 return Ok((ctype, data));
             }
         }
-        let r = self.blink.send(Method::GET, path, None).await?;
-        if !r.status().is_success() {
-            bail!("Blink returned HTTP {}", r.status().as_u16());
-        }
-        let ctype = r
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let data = r.bytes().await?;
+        let (ctype, data) = if let Some(l) = local {
+            let data = self.blink.local_clip(l.network, l.sync, &l.manifest, &l.clip).await?;
+            ("video/mp4".to_string(), data)
+        } else {
+            if path.starts_with("/local/") {
+                bail!("Invalid media path");
+            }
+            let r = self.blink.send(Method::GET, path, None).await?;
+            if !r.status().is_success() {
+                bail!("Blink returned HTTP {}", r.status().as_u16());
+            }
+            let ctype = r
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            (ctype, r.bytes().await?)
+        };
         self.remember(path, &ctype, &data);
         let storable = (ctype.starts_with("video/") || ctype.starts_with("image/"))
             && !ctype.contains('\n')
@@ -139,6 +151,7 @@ impl Media {
 
     /// Drop a media file from the caches (it was deleted from the account).
     pub async fn forget(&self, path: &str) {
+        let path = if path.starts_with("/local/") { path.split('?').next().unwrap_or(path) } else { path };
         self.cache.lock().unwrap().retain(|(p, _, _)| p != path);
         if let Ok(account) = self.blink.account_id().await {
             let file = self.disk_file(account, path);
@@ -160,6 +173,29 @@ impl Media {
         }
         self.disk_used.swap(0, Ordering::Relaxed)
     }
+}
+
+pub struct LocalRef {
+    pub network: u64,
+    pub sync: u64,
+    pub clip: String,
+    pub manifest: String,
+}
+
+/// Parse `/local/<network>/<module>/<clip>?m=<manifest>`.
+pub fn local_ref(path: &str) -> Option<LocalRef> {
+    let (head, manifest) = path.strip_prefix("/local/")?.split_once("?m=")?;
+    let mut parts = head.split('/');
+    let network = parts.next()?.parse().ok()?;
+    let sync = parts.next()?.parse().ok()?;
+    let clip = parts.next()?;
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (parts.next().is_none() && plain(clip) && plain(manifest)).then(|| LocalRef {
+        network,
+        sync,
+        clip: clip.to_string(),
+        manifest: manifest.to_string(),
+    })
 }
 
 /// A cache file is the content type, a line feed, then the media bytes.
@@ -321,6 +357,17 @@ pub fn start(media: Arc<Media>) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_clip_paths() {
+        let l = local_ref("/local/12/34/5678?m=9012").unwrap();
+        assert_eq!((l.network, l.sync, l.clip.as_str(), l.manifest.as_str()), (12, 34, "5678", "9012"));
+        assert!(local_ref("/local/12/34/5678").is_none());
+        assert!(local_ref("/local/12/34/56/78?m=1").is_none());
+        assert!(local_ref("/local/12/34/../x?m=1").is_none());
+        assert!(local_ref("/local/12/34/5?m=1/../2").is_none());
+        assert!(local_ref("/api/v1/x?m=1").is_none());
+    }
 
     #[test]
     fn disk_cache_round_trip_and_prune() {
